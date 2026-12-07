@@ -498,7 +498,7 @@ var GL3D = (function () {
       var c = race.cars[i];
       if (c === me && cockpit) continue;         // 车手视角隐藏自己的车
       var s = Track.sample3d(track, c.z, {});
-      var wx = s.x + s.nx * c.offset, wz = s.z + s.nz * c.offset, wy = s.y + 0.32;   // 路面在 +0.30，车踩在路面上
+      var wx = s.x + s.nx * c.offset, wz = s.z + s.nz * c.offset, wy = s.y + 0.62;   // 路面在 +0.30，车踩在路面上
       var car = buildCar(c);
       m4.compose(model, wx, wy, wz, c.heading, c.roll || 0, c.pitch || 0, 1, 1, 1);
       bindMesh(car.chassis, model);
