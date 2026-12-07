@@ -185,7 +185,7 @@ var Race = (function () {
     /* 转向必须随车速：真实车静止时打方向车头不会转。
      * 之前没有这个约束，按 D 就能以 0 速度原地转 79°，表现为「车快速往右转」。 */
     var yawSpeed = Util.clamp(Math.abs(v) / 3, 0, 1);   // 3 m/s 以上就能全权转向
-    p.heading -= steerForYaw * steerTrim * YAW_RATE * yawAuth * speedFactor * yawSpeed * dt;
+    p.heading += steerForYaw * steerTrim * YAW_RATE * yawAuth * speedFactor * yawSpeed * dt;
 
     // 6) 位移：按车头与赛道方向的夹角前进（打滑时衰减）
     var err = Util.wrapAngle(p.heading - smp.h);
@@ -193,7 +193,7 @@ var Race = (function () {
     var slip = Util.clamp(err, -maxSlip, maxSlip);
     var dist = v * Math.cos(slip) * dt;
     p.z = (p.z + dist + track.trackLength) % track.trackLength;
-    p.offset += v * dt * Math.sin(-slip);   // 符号修正：车头偏左就向左漂，偏右就向右漂
+    p.offset += v * dt * Math.sin(slip);   // 符号修正：车头偏左就向左漂，偏右就向右漂
     p.offset = Util.clamp(p.offset, -60, 60);
     // 轻微回正：车还在路面上时，很小的横向偏移会被慢慢拉回中线附近（模拟轮胎自然回正）
     if (Math.abs(p.offset) < Track.ROAD_HALF) p.offset *= (1 - 0.35 * dt);
@@ -267,7 +267,7 @@ var Race = (function () {
     var speedFactor = Util.clamp(0.34 + spdPct * 0.95, 0.34, 1.05);
     var yawAuth = Util.clamp(0.62 + 0.38 * spdPct, 0.62, 1.05) * Util.clamp(grip, 0.7, 1.1);
     var aiYawSpeed = Util.clamp(Math.abs(c.speed) / 6, 0, 1);
-    c.heading -= steer * YAW_RATE * yawAuth * speedFactor * aiYawSpeed * dt;
+    c.heading += steer * YAW_RATE * yawAuth * speedFactor * aiYawSpeed * dt;
 
     // 速度
     if (c.speed < limit) c.speed = Math.min(limit, c.speed + Cars.ACCEL * grip * throttle * dt);
@@ -279,7 +279,7 @@ var Race = (function () {
     var maxSlip = Util.clamp(0.30 * grip, 0.10, SLIP_MAX);
     var slip2 = Util.clamp(err2, -maxSlip, maxSlip);
     c.z = (c.z + c.speed * Math.cos(slip2) * dt + track.trackLength) % track.trackLength;
-    c.offset += c.speed * dt * Math.sin(-slip2);   // 同上，符号修正
+    c.offset += c.speed * dt * Math.sin(slip2);   // 同上，符号修正
     var lim = Track.ROAD_HALF + Track.RUNOFF_MAX - 2;
     c.offset = Util.clamp(c.offset, -lim, lim);
     c.wear = Util.clamp(c.wear + dt * 0.0035, 0, 1);
