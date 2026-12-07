@@ -49,7 +49,10 @@ if (!shell.includes(marker)) {
   process.exit(1);
 }
 
-const bundle = MODULES.map((f) => `/* ==================== ${f} ==================== */\n` + src(f)).join('\n\n');
+// three.js 内联：放在所有模块之前，模块里直接用 window.THREE
+const threeSrc = readFileSync(join(here, 'vendor', 'three.min.js'), 'utf8');
+const bundle = '/* ==================== three.js (inlined) ==================== */\n' + threeSrc +
+  '\n\n' + MODULES.map((f) => `/* ==================== ${f} ==================== */\n` + src(f)).join('\n\n');
 const out = shell.replace(marker, bundle);
 
 // 1) 最新构建
