@@ -59,9 +59,11 @@ var Race = (function () {
       // 发车格：两列交错，前后间隔 8 米
       var row = Math.floor(i / 2);
       var col = (i % 2 === 0) ? -1 : 1;
-      var smp = Track.sample3d(track, startS - row * 8, {});
+      // 发车格排在起点线前方（+20 米起），避免排到赛道末端的出界区域
+      var gridZ = startS + 20 + row * 8;
+      var smp = Track.sample3d(track, gridZ, {});
       cars.push(Cars.newCar(drivers[i], {
-        z: ((startS - row * 8) % track.trackLength + track.trackLength) % track.trackLength,
+        z: ((gridZ % track.trackLength) + track.trackLength) % track.trackLength,
         offset: col * 3.2,
         heading: smp.h,
         compound: optionsCompoundFor(opts.weatherId),

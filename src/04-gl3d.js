@@ -500,7 +500,7 @@ var GL3D = (function () {
       var s = Track.sample3d(track, c.z, {});
       var wx = s.x + s.nx * c.offset, wz = s.z + s.nz * c.offset, wy = s.y + 0.32;   // 路面在 +0.30，车踩在路面上
       var car = buildCar(c);
-      m4.compose(model, wx, wy, wz, c.heading + Math.PI, c.roll || 0, c.pitch || 0, 1, 1, 1);   // +π：修正车模朝向（模型 +z 是车头）
+      m4.compose(model, wx, wy, wz, c.heading, c.roll || 0, c.pitch || 0, 1, 1, 1);
       bindMesh(car.chassis, model);
       // 四轮
       var wb = 1.78, tw = 0.78;
