@@ -1,522 +1,326 @@
 /* =====================================================================
- * 04-gl3d.js —— 原生 WebGL 1.0 渲染器
- * 世界几何：路面 / 3D 路肩 / 缓冲区 / 草地 / 护栏 / 起跑线 / 维修区挡墙
- * 车辆几何：程序化拼装的 RB19 风格车模（鼻锥/车身/进气口/Halo/双翼/四轮）
- * 相机：第三人称刚性跟随（位置与视线都用车身真实航向，零滞后）/ 车手视角
+ * 04-gl3d.js —— three.js 渲染器（V2.0.0）
+ *
+ * 为什么换掉手写 WebGL：
+ *   手写实现里视图矩阵 / 透视投影 / 相机 lookAt / 模型矩阵各有各的坑，
+ *   反复出现「世界消失 / 车被埋在路面下 / 相机在车头看车尾 / 地面立起来」。
+ *   改用 three.js 后这些全部由引擎负责，本项目只负责：
+ *     · 用赛道数据生成世界几何（路面 / 路肩 / 缓冲区 / 草地 / 护栏 / 看台）
+ *     · 用基本体拼装车模
+ *     · 每帧设置 car.position / car.rotation.y 和 camera.position / lookAt
+ *
+ * 坐标约定（与 01-core / 02-race 一致）：
+ *   forward = (sin h, cos h)，h 增大 = 向右偏；本地 +z 是车头
+ *   three.js 的 rotation.y = h 时，本地 +z 正好映射到 (sin h, 0, cos h) —— 天然对齐
  * ===================================================================== */
 'use strict';
 
 var GL3D = (function () {
-  var gl = null, canvas = null;
-  var prog = null, loc = {};
-  var worldMeshes = [];   // 世界按块切分，避免单网格顶点数超过 Uint16 索引上限
-  var carCache = {};
-  var state = { camera: 'chase', camPos: [0, 0, 0], camInit: false };
+  var renderer = null, scene = null, camera = null;
+  var worldMesh = null;
+  var carCache = {};          // driver.id → THREE.Group
+  var state = { camera: 'chase' };
 
-  // ---------- 矩阵工具（列主序，m[15]=1）----------
-  var m4 = {
-    identity: function () { return [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]; },
-    multiply: function (out, a, b) {
-      for (var i = 0; i < 4; i++) for (var j = 0; j < 4; j++) {
-        out[i * 4 + j] = a[0 * 4 + j] * b[i * 4 + 0] + a[1 * 4 + j] * b[i * 4 + 1] + a[2 * 4 + j] * b[i * 4 + 2] + a[3 * 4 + j] * b[i * 4 + 3];
-      }
-      return out;
-    },
-    compose: function (o, x, y, z, yaw, roll, pitch, sx, sy, sz) {
-      var cy = Math.cos(yaw), sy_ = Math.sin(yaw), cr = Math.cos(roll || 0), sr = Math.sin(roll || 0);
-      var cp = Math.cos(pitch || 0), sp = Math.sin(pitch || 0);
-      sx = sx || 1; sy = sy || 1; sz = sz || 1;
-      o[0] = (cy * cr + sy_ * sp * sr) * sx; o[1] = (sr * cp) * sx; o[2] = (-sy_ * cr + cy * sp * sr) * sx; o[3] = 0;
-      o[4] = (-cy * sr + sy_ * sp * cr) * sy; o[5] = (cr * cp) * sy; o[6] = (sy_ * sr + cy * sp * cr) * sy; o[7] = 0;
-      o[8] = (sy_ * cp) * sz; o[9] = (-sp) * sz; o[10] = (cy * cp) * sz; o[11] = 0;
-      o[12] = x; o[13] = y; o[14] = z; o[15] = 1;
-      return o;
-    },
-    perspective: function (o, fovy, aspect, near, far) {
-      var f = 1 / Math.tan(fovy / 2), nf = 1 / (near - far);
-      o[0] = f / aspect; o[1] = 0; o[2] = 0; o[3] = 0;
-      o[4] = 0; o[5] = f; o[6] = 0; o[7] = 0;
-      o[8] = 0; o[9] = 0; o[10] = (far + near) * nf; o[11] = -1;
-      o[12] = 0; o[13] = 0; o[14] = 2 * far * near * nf; o[15] = 0;
-      return o;
-    },
-    lookAt: function (o, ex, ey, ez, cx, cy, cz, ux, uy, uz) {
-      var zx = ex - cx, zy = ey - cy, zz = ez - cz;
-      var zl = Math.hypot(zx, zy, zz) || 1; zx /= zl; zy /= zl; zz /= zl;
-      var xx = uy * zz - uz * zy, xy = uz * zx - ux * zz, xz = ux * zy - uy * zx;
-      var xl = Math.hypot(xx, xy, xz) || 1; xx /= xl; xy /= xl; xz /= xl;
-      var yx = zy * xz - zz * xy, yy = zz * xx - zx * xz, yz = zx * xy - zy * xx;
-      /* 列主序视图矩阵：第 0 列 = 右轴，第 1 列 = 上轴，第 2 列 = 反向视线。
-       * 之前写成了行主序（转置矩阵），整个世界被渲染成镜像/转动的样子：
-       * 车看着停在隔离带上、实际在往后跑、路面像一堵墙 —— 全是这个转置造成的。 */
-      o[0] = xx; o[1] = xy; o[2] = xz; o[3] = 0;
-      o[4] = yx; o[5] = yy; o[6] = yz; o[7] = 0;
-      o[8] = zx; o[9] = zy; o[10] = zz; o[11] = 0;
-      o[12] = -(xx * ex + xy * ey + xz * ez);
-      o[13] = -(yx * ex + yy * ey + yz * ez);
-      o[14] = -(zx * ex + zy * ey + zz * ez);
-      o[15] = 1;
-      return o;
-    },
-  };
+  // ---------------- 初始化 ----------------
+  function init(canvas) {
+    if (!window.THREE) return false;
+    try {
+      renderer = new THREE.WebGLRenderer({ canvas: canvas, antialias: true, alpha: false });
+    } catch (e) { return false; }
+    if (!renderer) return false;
+    renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
+    renderer.setSize(canvas.clientWidth, canvas.clientHeight, false);
 
-  // ---------- 网格构建器 ----------
-  function Builder() {
-    var pos = [], nrm = [], col = [], idx = [], base = 0;
-    function pushQuadN(a, b, c, d, color, nx, ny, nz) {
-      [a, b, c, d].forEach(function (p) { pos.push(p[0], p[1], p[2]); nrm.push(nx, ny, nz); col.push(color[0], color[1], color[2]); });
-      idx.push(base, base + 1, base + 2, base, base + 2, base + 3); base += 4;
-    }
-    function pushTri(a, b, c, color) {
-      [a, b, c].forEach(function (p) { pos.push(p[0], p[1], p[2]); nrm.push(0, 1, 0); col.push(color[0], color[1], color[2]); });
-      idx.push(base, base + 1, base + 2); base += 3;
-    }
-    var api = {
-      box: function (cx, cy, cz, sx, sy, sz, color) {
-        var hx = sx / 2, hy = sy / 2, hz = sz / 2;
-        var p = function (dx, dy, dz) { return [cx + dx * hx, cy + dy * hy, cz + dz * hz]; };
-        var C = color;
-        // 6 个面（外法线朝外，逆时针）
-        pushQuadN(p(-1, -1, 1), p(1, -1, 1), p(1, 1, 1), p(-1, 1, 1), C, 0, 0, 1);
-        pushQuadN(p(1, -1, -1), p(-1, -1, -1), p(-1, 1, -1), p(1, 1, -1), C, 0, 0, -1);
-        pushQuadN(p(1, -1, 1), p(1, -1, -1), p(1, 1, -1), p(1, 1, 1), C, 1, 0, 0);
-        pushQuadN(p(-1, -1, -1), p(-1, -1, 1), p(-1, 1, 1), p(-1, 1, -1), C, -1, 0, 0);
-        pushQuadN(p(-1, 1, 1), p(1, 1, 1), p(1, 1, -1), p(-1, 1, -1), C, 0, 1, 0);
-        pushQuadN(p(-1, -1, -1), p(1, -1, -1), p(1, -1, 1), p(-1, -1, 1), C, 0, -1, 0);
-        return api;
-      },
-      quadUp: function (a, b, c, d, color) {
-        var ux = b[0] - a[0], uz = b[2] - a[2], vx = d[0] - a[0], vz = d[2] - a[2];
-        var ny = uz * vx - ux * vz;
-        if (ny >= 0) pushQuadN(a, b, c, d, color, 0, 1, 0); else pushQuadN(d, c, b, a, color, 0, 1, 0);
-        return api;
-      },
-      quad: function (a, b, c, d, color) {
-        var nx = (b[0] - a[0]) || 0.001, ny = b[1] - a[1], nz = b[2] - a[2];
-        var l = Math.hypot(nx, ny, nz) || 1;
-        pushQuadN(a, b, c, d, color, nx / l, ny / l, nz / l);
-        return api;
-      },
-      tri: function (a, b, c, color) { pushTri(a, b, c, color); return api; },
-      /** 沿 z 轴放样：sections = [{z, pts:[[x,y],...]}]，每层点数相同 */
-      loft: function (sections, color) {
-        var C = color || [1, 1, 1];
-        for (var i = 0; i + 1 < sections.length; i++) {
-          var A = sections[i], B = sections[i + 1];
-          for (var k = 0; k + 1 < A.pts.length; k++) {
-            var a0 = [A.pts[k][0], A.pts[k][1], A.z], a1 = [A.pts[k + 1][0], A.pts[k + 1][1], A.z];
-            var b0 = [B.pts[k][0], B.pts[k][1], B.z], b1 = [B.pts[k + 1][0], B.pts[k + 1][1], B.z];
-            var ux = a1[0] - a0[0], uy = a1[1] - a0[1], uz = a1[2] - a0[2];
-            var vx = b0[0] - a0[0], vy = b0[1] - a0[1], vz = b0[2] - a0[2];
-            var nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
-            var nl = Math.hypot(nx, ny, nz) || 1;
-            pushQuadN(a0, a1, b1, b0, C, nx / nl, ny / nl, nz / nl);
-          }
-        }
-        return api;
-      },
-      /** 沿三维折线生成细管（Halo 用）：pts=[[x,y,z],...], r=半径 */
-      tube: function (pts, r, color) {
-        var C = color || [0.1, 0.1, 0.12], SIDES = 6;
-        for (var i = 0; i + 1 < pts.length; i++) {
-          var p0 = pts[i], p1 = pts[i + 1];
-          var dx = p1[0] - p0[0], dy = p1[1] - p0[1], dz = p1[2] - p0[2];
-          var dl = Math.hypot(dx, dy, dz) || 1;
-          var rx = 0, ry = 1, rz = 0;
-          if (Math.abs(dy / dl) > 0.9) { rx = 1; ry = 0; }
-          var ux = dy * rz - dz * ry, uy = dz * rx - dx * rz, uz = dx * ry - dy * rx;
-          var ul = Math.hypot(ux, uy, uz) || 1; ux /= ul; uy /= ul; uz /= ul;
-          var vx = dy * uz - dz * uy, vy = dz * ux - dx * uz, vz = dx * uy - dy * ux;
-          for (var s = 0; s < SIDES; s++) {
-            var t0 = (s / SIDES) * Math.PI * 2, t1 = ((s + 1) / SIDES) * Math.PI * 2;
-            var c0 = Math.cos(t0) * r, s0 = Math.sin(t0) * r, c1 = Math.cos(t1) * r, s1 = Math.sin(t1) * r;
-            var q0 = [p0[0] + ux * c0 + vx * s0, p0[1] + uy * c0 + vy * s0, p0[2] + uz * c0 + vz * s0];
-            var q1 = [p0[0] + ux * c1 + vx * s1, p0[1] + uy * c1 + vy * s1, p0[2] + uz * c1 + vz * s1];
-            var q2 = [p1[0] + ux * c1 + vx * s1, p1[1] + uy * c1 + vy * s1, p1[2] + uz * c1 + vz * s1];
-            var q3 = [p1[0] + ux * c0 + vx * s0, p1[1] + uy * c0 + vy * s0, p1[2] + uz * c0 + vz * s0];
-            pushQuadN(q0, q1, q2, q3, C, q0[0] - p0[0], q0[1] - p0[1], q0[2] - p0[2]);
-          }
-        }
-        return api;
-      },
-      upload: function () {
-        if (!pos.length) return null;
-        var vb = gl.createBuffer();
-        gl.bindBuffer(gl.ARRAY_BUFFER, vb);
-        var data = new Float32Array(pos.length + nrm.length + col.length);
-        var N = pos.length / 3;
-        for (var i = 0; i < N; i++) {
-          data[i * 9 + 0] = pos[i * 3]; data[i * 9 + 1] = pos[i * 3 + 1]; data[i * 9 + 2] = pos[i * 3 + 2];
-          data[i * 9 + 3] = nrm[i * 3]; data[i * 9 + 4] = nrm[i * 3 + 1]; data[i * 9 + 5] = nrm[i * 3 + 2];
-          data[i * 9 + 6] = col[i * 3]; data[i * 9 + 7] = col[i * 3 + 1]; data[i * 9 + 8] = col[i * 3 + 2];
-        }
-        gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
-        var ib = gl.createBuffer();
-        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
-        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(idx), gl.STATIC_DRAW);
-        return { vb: vb, ib: ib, count: idx.length };
-      },
-    };
-    return api;
-  }
+    scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x9db8d0);
+    scene.fog = new THREE.Fog(0x9db8d0, 400, 2200);
 
-  // ---------- 初始化 ----------
-  function init(cv) {
-    canvas = cv;
-    gl = canvas.getContext('webgl', { antialias: true, alpha: false })
-      || canvas.getContext('experimental-webgl', { antialias: true });
-    if (!gl) return false;
-    var vs = [
-      'attribute vec3 aPos; attribute vec3 aNrm; attribute vec3 aCol;',
-      'uniform mat4 uVP; uniform mat4 uModel;',
-      'varying vec3 vN; varying vec3 vC; varying float vFog;',
-      'void main(){',
-      '  vec4 wp = uModel * vec4(aPos,1.0);',
-      '  vN = mat3(uModel) * aNrm;',
-      '  vC = aCol;',
-      '  vec4 cp = uVP * wp;',
-      '  vFog = clamp((cp.w - 120.0) / 620.0, 0.0, 1.0);',
-      '  gl_Position = cp;',
-      '}',
-    ].join('\n');
-    var fs = [
-      'precision mediump float;',
-      'uniform vec3 uLight; uniform vec3 uFogCol;',
-      'varying vec3 vN; varying vec3 vC; varying float vFog;',
-      'void main(){',
-      '  vec3 n = normalize(vN);',
-      '  float d = max(dot(n, uLight), 0.0);',
-      '  float amb = 0.55;',
-      '  vec3 c = vC * (amb + 0.55 * d);',
-      '  c = mix(c, uFogCol, vFog * 0.85);',
-      '  gl_FragColor = vec4(c, 1.0);',
-      '}',
-    ].join('\n');
-    function sh(type, src) {
-      var s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
-      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error('shader: ' + gl.getShaderInfoLog(s));
-      return s;
-    }
-    prog = gl.createProgram();
-    gl.attachShader(prog, sh(gl.VERTEX_SHADER, vs));
-    gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, fs));
-    gl.linkProgram(prog);
-    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error('link: ' + gl.getProgramInfoLog(prog));
-    gl.useProgram(prog);
-    loc.aPos = gl.getAttribLocation(prog, 'aPos');
-    loc.aNrm = gl.getAttribLocation(prog, 'aNrm');
-    loc.aCol = gl.getAttribLocation(prog, 'aCol');
-    loc.uVP = gl.getUniformLocation(prog, 'uVP');
-    loc.uModel = gl.getUniformLocation(prog, 'uModel');
-    loc.uLight = gl.getUniformLocation(prog, 'uLight');
-    loc.uFogCol = gl.getUniformLocation(prog, 'uFogCol');
-    gl.enable(gl.DEPTH_TEST);
-    gl.disable(gl.CULL_FACE);   // 双面渲染：避免部分四边形因缠绕顺序被剔除（路面曾因此不可见）
-    gl.clearColor(0.62, 0.74, 0.86, 1);
+    scene.add(new THREE.AmbientLight(0xffffff, 0.85));
+    var sun = new THREE.DirectionalLight(0xffffff, 0.75);
+    sun.position.set(300, 600, 200);
+    scene.add(sun);
+
+    camera = new THREE.PerspectiveCamera(68, 1, 0.5, 6000);
     return true;
   }
-
-  function available() { return !!gl; }
-
-  // ---------- 世界几何 ----------
-  function buildWorld(track) {
-    if (!gl) return null;          // 无 WebGL 上下文时安全退出（页面会有明确提示）
-    var b = Builder();
-    var n = track.count;
-    var RH = Track.ROAD_HALF, CW = Track.CURB_W, RU = Track.RUNOFF_MAX, WH = Track.WALL_H;
-    var grass = Util.hex2rgb('#3f7a3a'), road = Util.hex2rgb('#4a4d52'), runoff = Util.hex2rgb('#9a8f76');
-    var kerbA = Util.hex2rgb('#e8e8e8'), kerbB = Util.hex2rgb('#d81f26'), wallC = Util.hex2rgb('#cfd6de');
-    var lineC = Util.hex2rgb('#e8edf5');
-
-    for (var i = 0; i < n; i++) {
-      /* 每 180 段切一块：单块约 1.3 万顶点，安全低于 Uint16 索引上限 65535。 */
-      if (i > 0 && i % 180 === 0) { worldMeshes.push(b.upload()); b = Builder(); }
-      var a = track.segments[i], c = track.segments[(i + 1) % n];
-      var gy = a.y - 0.55;                 // 草地明显压低，避免与路面抢深度
-      // 用局部法向
-      var n0x = -Math.cos(a.h), n0z = Math.sin(a.h);
-      var n1x = -Math.cos(c.h), n1z = Math.sin(c.h);
-      function P(seg, nx, nz, off, y) { return [seg.x + nx * off, y, seg.z + nz * off]; }
-      // 草地
-      b.quadUp(P(a, n0x, n0z, -(RU + 80), gy), P(c, n1x, n1z, -(RU + 80), gy), P(c, n1x, n1z, 0, gy), P(a, n0x, n0z, 0, gy), grass);
-      b.quadUp(P(a, n0x, n0z, 0, gy), P(c, n1x, n1z, 0, gy), P(c, n1x, n1z, RU + 80, gy), P(a, n0x, n0z, RU + 80, gy), grass);
-      // 缓冲区
-      b.quadUp(P(a, n0x, n0z, -(RU), a.y + 0.12), P(c, n1x, n1z, -(RU), c.y + 0.12), P(c, n1x, n1z, -(RH + CW), c.y + 0.12), P(a, n0x, n0z, -(RH + CW), a.y + 0.12), runoff);
-      b.quadUp(P(a, n0x, n0z, RH + CW, a.y + 0.12), P(c, n1x, n1z, RH + CW, c.y + 0.12), P(c, n1x, n1z, RU, c.y + 0.12), P(a, n0x, n0z, RU, a.y + 0.12), runoff);
-      // 路面
-      b.quadUp(P(a, n0x, n0z, -RH, a.y + 0.30), P(c, n1x, n1z, -RH, c.y + 0.30), P(c, n1x, n1z, RH, c.y + 0.30), P(a, n0x, n0z, RH, a.y + 0.30), road);
-      // 边线
-      b.quadUp(P(a, n0x, n0z, -RH, a.y + 0.36), P(c, n1x, n1z, -RH, c.y + 0.36), P(c, n1x, n1z, -RH + 0.5, c.y + 0.36), P(a, n0x, n0z, -RH + 0.5, a.y + 0.36), lineC);
-      b.quadUp(P(a, n0x, n0z, RH - 0.5, a.y + 0.36), P(c, n1x, n1z, RH - 0.5, c.y + 0.36), P(c, n1x, n1z, RH, c.y + 0.36), P(a, n0x, n0z, RH, a.y + 0.36), lineC);
-      // 3D 路肩：块状（每段两端缩进 1.5%，留约 9cm 接缝）
-      if (a.curb) {
-        var kc = (Math.floor(i / 2) % 2 === 0) ? kerbA : kerbB;
-        [-1, 1].forEach(function (sd) {
-          var in0 = 0.015, in1 = 0.985;
-          var mixp = function (seg0, seg1, nx, nz, off, y, k) {
-            return [Util.lerp(seg0.x, seg1.x, k) + nx * off * sd, Util.lerp(seg0.y, seg1.y, k) + y, Util.lerp(seg0.z, seg1.z, k) + nz * off * sd];
-          };
-          var ka = mixp(a, c, n0x, n0z, RH + CW, 0.14, in0), kb = mixp(a, c, n0x, n0z, RH + CW, 0.14, in1);
-          var kc2 = mixp(a, c, n1x, n1z, RH + CW, 0.14, in0), kd = mixp(a, c, n1x, n1z, RH + CW, 0.14, in1);
-          var ia = mixp(a, c, n0x, n0z, RH, 0.14, in0), ib2 = mixp(a, c, n1x, n1z, RH, 0.14, in0);
-          var ia2 = mixp(a, c, n0x, n0z, RH, 0.14, in1), ib3 = mixp(a, c, n1x, n1z, RH, 0.14, in1);
-          b.quadUp(ia2, ib3, kd, kc2, kc);
-          b.quad([ia[0], a.y + 0.02, ia[2]], [kb[0], c.y + 0.02, kb[2]], [kc2[0], a.y + 0.45, kc2[2]], ia2, Util.shade(kc, 0.8));
-        });
-      }
-      // 护栏（两侧，高 0.95m）
-      [-1, 1].forEach(function (sd) {
-        var off = (RH + CW + RU) * sd;
-        var p0 = P(a, n0x, n0z, off, a.y), p1 = P(c, n1x, n1z, off, c.y);
-        var C = (Math.floor(i / 8) % 2 === 0) ? wallC : Util.shade(wallC, 0.86);
-        b.quad([p0[0], p0[1], p0[2]], [p1[0], p1[1], p1[2]], [p1[0], p1[1] + WH, p1[2]], [p0[0], p0[1] + WH, p0[2]], C);
-        b.quad([p1[0], p1[1], p1[2]], [p0[0], p0[1], p0[2]], [p0[0], p0[1] + WH, p0[2]], [p1[0], p1[1] + WH, p1[2]], Util.shade(C, 0.75));
-      });
-    }
-    // 起跑线（方格）
-    var s0 = track.segments[0];
-    for (var r = 0; r < 2; r++) for (var q = -9; q < 9; q += 2) {
-      var C = (r + q) % 2 === 0 ? lineC : Util.hex2rgb('#1a1d22');
-      var x0 = s0.x + (-Math.cos(s0.h)) * q, z0 = s0.z + Math.sin(s0.h) * q;
-      b.quadUp([x0, s0.y + 0.42, z0], [x0 + Math.sin(s0.h) * 2, s0.y + 0.42, z0 + Math.cos(s0.h) * 2],
-        [x0 + Math.sin(s0.h) * 2 - Math.cos(s0.h) * 1, s0.y + 0.42, z0 + Math.cos(s0.h) * 2 + Math.sin(s0.h) * 1],
-        [x0 - Math.cos(s0.h) * 1, s0.y + 0.42, z0 + Math.sin(s0.h) * 1], C);
-    }
-    // 维修区挡墙（覆盖整个让位范围，防止"护栏断开"）
-    var pit = track.pitZone;
-    if (pit) {
-      var pz = Util.hex2rgb('#d8dee6');
-      for (var pi = pit.start - 8; pi <= pit.end + 8; pi++) {
-        var idx = (pi + track.count) % track.count;
-        var pa = track.segments[idx], pb = track.segments[(idx + 1) % track.count];
-        var side = pit.side;
-        var nax = -Math.cos(pa.h) * side, naz = Math.sin(pa.h) * side;
-        var o0 = [pa.x + nax * (RH + CW + 8), pa.y, pa.z + naz * (RH + CW + 8)];
-        var o1 = [pb.x + nax * (RH + CW + 8), pb.y, pb.z + naz * (RH + CW + 8)];
-        b.quad(o0, o1, [o1[0], o1[1] + 1.1, o1[2]], [o0[0], o0[1] + 1.1, o0[2]], pz);
-      }
-    }
-    /* ---------- 观众看台 ----------
-     * 每隔若干段在赛道外侧放一座：阶梯看台 + 顶棚 + 观众色块。
-     * 位置取该段的外侧法向，高度贴该段地面。 */
-    var STAND_SPACING = 46;          // 每 46 段（约 138 米）一座
-    var STAND_COLORS = [
-      Util.hex2rgb('#1d2a44'), Util.hex2rgb('#8a1620'), Util.hex2rgb('#243b2e'),
-      Util.hex2rgb('#3a2a4a'), Util.hex2rgb('#4a3418'),
-    ];
-    var crowdPalette = [Util.hex2rgb('#b8a04a'), Util.hex2rgb('#9c4a4a'), Util.hex2rgb('#4a7aa8'),
-                        Util.hex2rgb('#b8b8b8'), Util.hex2rgb('#5a8a5a'), Util.hex2rgb('#8a6a8a')];
-    var roof = Util.hex2rgb('#c8d0da');
-    for (var si = 0; si < n; si += STAND_SPACING) {
-      var seg0 = track.segments[si];
-      var side = Math.abs(seg0.curve) > 0.004 ? 1 : -1;      // 弯道外侧
-      var snx = -Math.cos(seg0.h) * side, snz = Math.sin(seg0.h) * side;
-      var baseOff = RH + CW + RU + 14;
-      var bx = seg0.x + snx * baseOff, bz = seg0.z + snz * baseOff;
-      var by = seg0.y;
-      var standCol = STAND_COLORS[Math.floor(si / STAND_SPACING) % STAND_COLORS.length];
-      // 5 级阶梯看台（每级后退 2.2 米、抬高 1.1 米）
-      for (var tier = 0; tier < 5; tier++) {
-        var tOff = baseOff + tier * 2.2;
-        var tx = seg0.x + snx * tOff, tz = seg0.z + snz * tOff;
-        var ty = by + tier * 1.1;
-        // 台阶本体
-        b.box(tx, ty + 0.55, tz, 26, 1.1, 2.2, standCol);
-        // 观众（每级 6 个色块）
-        for (var ci2 = 0; ci2 < 6; ci2++) {
-          var ccx = tx - Math.cos(seg0.h) * 10 + Math.cos(seg0.h) * ci2 * 4;
-          var ccz = tz + Math.sin(seg0.h) * 10 - Math.sin(seg0.h) * ci2 * 4;
-          b.box(ccx, ty + 1.35, ccz, 2.4, 1.0, 1.2, crowdPalette[(ci2 + tier) % crowdPalette.length]);
-        }
-      }
-      // 顶棚（最后一级上方）
-      var rOff = baseOff + 4 * 2.2;
-      var rx = seg0.x + snx * rOff, rz = seg0.z + snz * rOff;
-      b.box(rx, by + 8.2, rz, 30, 0.5, 15, roof);
-      // 支撑柱
-      [-1, 1].forEach(function (sd) {
-        var px2 = seg0.x + snx * (rOff - 6) + Math.cos(seg0.h) * sd * 12;
-        var pz2 = seg0.z + snz * (rOff - 6) - Math.sin(seg0.h) * sd * 12;
-        b.box(px2, by + 4.2, pz2, 0.8, 8.4, 0.8, roof);
-      });
-    }
-
-    worldMeshes.push(b.upload());
-    return worldMeshes;
-  }
-
-  // ---------- 车模（RB19 风格，程序化拼装）----------
-  function buildCar(driver) {
-    var key = driver.id;
-    if (carCache[key]) return carCache[key];
-    var b = Builder();
-    var body = Util.hex2rgb(driver.color), acc = Util.hex2rgb(driver.accent), carbon = Util.hex2rgb('#15181d');
-    var helm = Util.hex2rgb('#ffd700'), black = Util.hex2rgb('#0a0c10');
-    /* ---------- 车身：按 RB19 轮廓做放样曲面 ---------- */
-    function ringPts(halfW, yb, yt, n) {
-      var pts = [], cy = (yb + yt) / 2, ry = (yt - yb) / 2;
-      for (var i = 0; i <= n; i++) {
-        var a = (i / n) * Math.PI * 2;
-        pts.push([Math.sin(a) * halfW, cy + Math.cos(a) * ry]);
-      }
-      return pts;
-    }
-    var STATIONS = [
-      [2.32, 0.075, 0.11, 0.20], [1.95, 0.115, 0.095, 0.255], [1.55, 0.165, 0.085, 0.325],
-      [1.10, 0.225, 0.080, 0.410], [0.60, 0.300, 0.075, 0.500], [0.10, 0.395, 0.072, 0.560],
-      [-0.40, 0.500, 0.070, 0.615], [-0.95, 0.470, 0.088, 0.600], [-1.45, 0.360, 0.130, 0.660],
-      [-1.95, 0.245, 0.190, 0.700], [-2.40, 0.155, 0.170, 0.560], [-2.62, 0.090, 0.155, 0.430],
-    ];
-    b.loft(STATIONS.map(function (s) { return { z: s[0], pts: ringPts(s[1], s[2], s[3], 10) }; }), body);
-    var coverSecs = [];
-    for (var ci = 0; ci < 9; ci++) {
-      var t = ci / 8;
-      coverSecs.push({ z: 0.45 - t * 2.55, pts: ringPts(0.135 - t * 0.105, 0.545 - t * 0.06, 0.80 - t * 0.33, 8) });
-    }
-    b.loft(coverSecs, body);
-    b.box(0, 0.715, 0.40, 0.20, 0.16, 0.10, black);      // 进气口朝前
-    b.box(0, 0.70, -2.02, 0.16, 0.14, 0.08, body);       // 后端车身色封口
-    [-1, 1].forEach(function (sd) { b.box(sd * 0.40, 0.42, 0.52, 0.11, 0.19, 0.22, black); });
-    var haloPts = [];
-    for (var hi = 0; hi <= 18; hi++) {
-      var ha = -Math.PI / 2 + (hi / 18) * Math.PI * 2;
-      var hx = Math.sin(ha) * 0.235, hz = Math.cos(ha) * 0.42 + 0.52;
-      var hy = 0.855 - (Math.max(0, Math.abs(ha) - 1.05) / (Math.PI - 1.05)) * 0.155;
-      haloPts.push([hx, hy, hz]);
-    }
-    b.tube(haloPts, 0.016, carbon);
-    b.tube([[0, 0.72, 0.94], [0, 0.855, 0.94]], 0.014, carbon);
-    b.box(0, 0.80, 0.30, 0.21, 0.19, 0.23, helm);
-    b.box(0, 0.66, 0.16, 0.33, 0.08, 0.60, carbon);
-    // 前翼：三层翼片 + 端板（红色）
-    [0.10, 0.20, 0.30].forEach(function (h, i) {
-      b.box(0, h, 2.35 - i * 0.10, 1.95 - i * 0.1, 0.035, 0.34, acc);
-    });
-    [-1, 1].forEach(function (sd) {
-      b.box(sd * 1.0, 0.22, 2.30, 0.035, 0.28, 0.52, acc);
-    });
-    // 尾翼：主翼 + DRS + 端板 + 梁翼
-    b.box(0, 0.90, -1.92, 1.05, 0.045, 0.34, acc);
-    b.box(0, 0.79, -2.18, 1.00, 0.038, 0.22, acc);
-    [-1, 1].forEach(function (sd) {
-      b.box(sd * 0.95, 0.72, -2.02, 0.035, 0.62, 0.72, acc);
-    });
-    b.box(0, 0.42, -2.30, 0.92, 0.035, 0.22, carbon);
-    b.box(0, 0.30, -2.42, 0.82, 0.030, 0.18, carbon);
-    // 底板 + 扩散器
-    b.box(0, 0.10, -0.15, 1.30, 0.06, 4.0, carbon);
-    b.box(0, 0.24, -2.10, 0.68, 0.26, 0.44, black);
-    // 侧箱进气口（贴着车身，不飘在外面）
-    [-1, 1].forEach(function (sd) {
-      b.box(sd * 0.27, 0.40, 0.55, 0.10, 0.16, 0.20, black);
-    });
-    // 轮胎：四个轮组（胎面 + 配方色侧壁）
-    var comp = Cars.compounds[driver.compound || 'medium'] || Cars.compounds.medium;
-    var ring = Util.hex2rgb(comp.ring);
-    var wheel = Builder();
-    // 轮胎主体：细长环（用 8 段近似圆柱）
-    var SEG = 10, R = 0.36, W = 0.24;
-    for (var k = 0; k < SEG; k++) {
-      var a0 = (k / SEG) * Math.PI * 2, a1 = ((k + 1) / SEG) * Math.PI * 2;
-      var p0 = [Math.cos(a0) * R, Math.sin(a0) * R, -W / 2], p1 = [Math.cos(a1) * R, Math.sin(a1) * R, -W / 2];
-      var p2 = [Math.cos(a1) * R, Math.sin(a1) * R, W / 2], p3 = [Math.cos(a0) * R, Math.sin(a0) * R, W / 2];
-      wheel.quad(p0, p1, p2, p3, black);
-      // 侧壁色环
-      wheel.quad(p0, p1, [p1[0] * 0.96, p1[1] * 0.96, W / 2 + 0.01], [p0[0] * 0.96, p0[1] * 0.96, W / 2 + 0.01], ring);
-    }
-    var wheelMesh = wheel.upload();
-    var chassis = b.upload();
-    var car = { chassis: chassis, wheel: wheelMesh };
-    carCache[key] = car;
-    return car;
-  }
-
-  // ---------- 绘制 ----------
-  var vp = new Float32Array(16), model = new Float32Array(16), proj = new Float32Array(16), view = new Float32Array(16);
-
-  function bindMesh(mesh, mtx) {
-    gl.bindBuffer(gl.ARRAY_BUFFER, mesh.vb);
-    gl.vertexAttribPointer(loc.aPos, 3, gl.FLOAT, false, 36, 0);
-    gl.vertexAttribPointer(loc.aNrm, 3, gl.FLOAT, false, 36, 12);
-    gl.vertexAttribPointer(loc.aCol, 3, gl.FLOAT, false, 36, 24);
-    gl.enableVertexAttribArray(loc.aPos);
-    gl.enableVertexAttribArray(loc.aNrm);
-    gl.enableVertexAttribArray(loc.aCol);
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, mesh.ib);
-    gl.uniformMatrix4fv(loc.uModel, false, mtx);
-    gl.drawElements(gl.TRIANGLES, mesh.count, gl.UNSIGNED_SHORT, 0);
-  }
+  function available() { return !!renderer; }
 
   function resize() {
-    if (!gl) return;
-    var dpr = Math.min(2, window.devicePixelRatio || 1);
-    var w = Math.floor(canvas.clientWidth * dpr), h = Math.floor(canvas.clientHeight * dpr);
-    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
-    gl.viewport(0, 0, canvas.width, canvas.height);
+    if (!renderer) return;
+    var w = renderer.domElement.clientWidth, h = renderer.domElement.clientHeight;
+    if (renderer.domElement.width !== Math.floor(w * renderer.getPixelRatio()) ||
+        renderer.domElement.height !== Math.floor(h * renderer.getPixelRatio())) {
+      renderer.setSize(w, h, false);
+      camera.aspect = w / Math.max(1, h);
+      camera.updateProjectionMatrix();
+    }
   }
 
-  function draw(race, dt) {
-    if (!gl || !worldMeshes.length) return;   // 没有 WebGL 就不画 3D，HUD 仍可用
+  // ---------------- 世界几何 ----------------
+  function buildWorld(track) {
+    if (!scene) return null;
+    if (worldMesh) { scene.remove(worldMesh); worldMesh.geometry.dispose(); worldMesh = null; }
+
+    var RH = Track.ROAD_HALF, CW = Track.CURB_W, RU = Track.RUNOFF_MAX;
+    var C = {
+      road: [0.28, 0.29, 0.31],
+      runoff: [0.55, 0.50, 0.38],
+      grass: [0.24, 0.45, 0.22],
+      line: [0.92, 0.94, 0.97],
+      kerbA: [0.90, 0.90, 0.92],
+      kerbB: [0.80, 0.10, 0.12],
+      wall: [0.78, 0.81, 0.85],
+      stand: [0.16, 0.20, 0.30],
+      crowd: [0.55, 0.42, 0.22],
+      roof: [0.72, 0.76, 0.80],
+    };
+    var pos = [], col = [], idx = [];
+    function quad(a, b, c, d, color) {
+      var base = pos.length / 3;
+      pos.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2], d[0], d[1], d[2]);
+      for (var k = 0; k < 4; k++) col.push(color[0], color[1], color[2]);
+      idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
+    }
+    function box(cx, cy, cz, sx, sy, sz, color, yaw) {
+      // 简单的轴对齐盒子（看台/护栏用），yaw 只在需要时旋转
+      var hx = sx / 2, hy = sy / 2, hz = sz / 2;
+      var cyaw = Math.cos(yaw || 0), syaw = Math.sin(yaw || 0);
+      function P(lx, ly, lz) {
+        return [cx + lx * cyaw + lz * syaw, cy + ly, cz - lx * syaw + lz * cyaw];
+      }
+      // 8 个角
+      var c000 = P(-hx, -hy, -hz), c100 = P(hx, -hy, -hz), c110 = P(hx, hy, -hz), c010 = P(-hx, hy, -hz);
+      var c001 = P(-hx, -hy, hz), c101 = P(hx, -hy, hz), c111 = P(hx, hy, hz), c011 = P(-hx, hy, hz);
+      quad(c001, c101, c111, c011, color);   // +z
+      quad(c100, c000, c010, c110, color);   // -z
+      quad(c101, c100, c110, c111, color);   // +x
+      quad(c000, c001, c011, c010, color);   // -x
+      quad(c011, c111, c110, c010, color);   // +y
+      quad(c000, c100, c101, c001, color);   // -y
+    }
+
+    var n = track.count;
+    for (var i = 0; i < n; i++) {
+      var a = track.segments[i], b = track.segments[(i + 1) % n];
+      var n0x = -Math.cos(a.h), n0z = Math.sin(a.h);
+      var n1x = -Math.cos(b.h), n1z = Math.sin(b.h);
+      function P(seg, nx, nz, off, dy) { return [seg.x + nx * off, seg.y + (dy || 0), seg.z + nz * off]; }
+
+      // 草地（左右各一片，从缓冲区边缘到很远）
+      quad(P(a, n0x, n0z, -(RU + 260), -0.30), P(b, n1x, n1z, -(RU + 260), -0.30),
+           P(b, n1x, n1z, -RU, -0.30), P(a, n0x, n0z, -RU, -0.30), C.grass);
+      quad(P(a, n0x, n0z, RU, -0.30), P(b, n1x, n1z, RU, -0.30),
+           P(b, n1x, n1z, RU + 260, -0.30), P(a, n0x, n0z, RU + 260, -0.30), C.grass);
+      // 缓冲区（两侧）
+      quad(P(a, n0x, n0z, -(RH + CW), 0.02), P(b, n1x, n1z, -(RH + CW), 0.02),
+           P(b, n1x, n1z, -RU, 0.02), P(a, n0x, n0z, -RU, 0.02), C.runoff);
+      quad(P(a, n0x, n0z, RU, 0.02), P(b, n1x, n1z, RU, 0.02),
+           P(b, n1x, n1z, RH + CW, 0.02), P(a, n0x, n0z, RH + CW, 0.02), C.runoff);
+      // 路肩（立体块：顶面 + 内侧立面），按弯道显示
+      if (a.curb) {
+        [-1, 1].forEach(function (sd) {
+          var kc = (Math.floor(i / 3) % 2 === 0) ? C.kerbA : C.kerbB;
+          var inA = [a.x + n0x * RH * sd, a.y + 0.12, a.z + n0z * RH * sd];
+          var inB = [b.x + n1x * RH * sd, b.y + 0.12, b.z + n1z * RH * sd];
+          var outA = [a.x + n0x * (RH + CW) * sd, a.y + 0.12, a.z + n0z * (RH + CW) * sd];
+          var outB = [b.x + n1x * (RH + CW) * sd, b.y + 0.12, b.z + n1z * (RH + CW) * sd];
+          quad(inA, inB, outB, outA, kc);                                    // 顶面
+          quad([inA[0], a.y + 0.01, inA[2]], [inB[0], b.y + 0.01, inB[2]], inB, inA, kc); // 内侧立面
+        });
+      }
+      // 路面
+      quad(P(a, n0x, n0z, -RH, 0.06), P(b, n1x, n1z, -RH, 0.06),
+           P(b, n1x, n1z, RH, 0.06), P(a, n0x, n0z, RH, 0.06), C.road);
+      // 两侧白线
+      quad(P(a, n0x, n0z, -RH, 0.09), P(b, n1x, n1z, -RH, 0.09),
+           P(b, n1x, n1z, -RH + 0.45, 0.09), P(a, n0x, n0z, -RH + 0.45, 0.09), C.line);
+      quad(P(a, n0x, n0z, RH - 0.45, 0.09), P(b, n1x, n1z, RH - 0.45, 0.09),
+           P(b, n1x, n1z, RH, 0.09), P(a, n0x, n0z, RH, 0.09), C.line);
+      // 护栏（两侧，高 1.0 米）
+      [-1, 1].forEach(function (sd) {
+        var off = (RH + CW + RU) * sd;
+        var p0 = [a.x + n0x * off, a.y, a.z + n0z * off];
+        var p1 = [b.x + n1x * off, b.y, b.z + n1z * off];
+        var wallC = (Math.floor(i / 6) % 2 === 0) ? C.wall : [C.wall[0] * 0.82, C.wall[1] * 0.82, C.wall[2] * 0.82];
+        quad([p0[0], p0[1], p0[2]], [p1[0], p1[1], p1[2]], [p1[0], p1[1] + 1.0, p1[2]], [p0[0], p0[1] + 1.0, p0[2]], wallC);
+      });
+    }
+
+    // 起点线（棋盘格）
+    var s0 = track.segments[0];
+    var nx0 = -Math.cos(s0.h), nz0 = Math.sin(s0.h);
+    for (var r = 0; r < 2; r++) {
+      for (var q = -8; q < 8; q += 2) {
+        var colC = ((r + q) % 4 === 0) ? C.line : [0.12, 0.13, 0.15];
+        var a0 = s0.x + nx0 * q, a1 = s0.x + nx0 * (q + 2);
+        var b0 = s0.z + nz0 * q, b1 = s0.z + nz0 * (q + 2);
+        var fx = Math.sin(s0.h), fz = Math.cos(s0.h);
+        var z0 = r * 1.2, z1 = z0 + 1.2;
+        quad([a0, s0.y + 0.10, b0], [a1, s0.y + 0.10, b1],
+             [a1 + fx * (z1 - z0), s0.y + 0.10, b1 + fz * (z1 - z0)],
+             [a0 + fx * (z1 - z0), s0.y + 0.10, b0 + fz * (z1 - z0)], colC);
+      }
+    }
+
+    // 观众看台：沿赛道每 40 段一座（阶梯 + 顶棚 + 观众色块）
+    var STAND_SPACING = 40;
+    for (var si = 0; si < n; si += STAND_SPACING) {
+      var seg0 = track.segments[si];
+      var side = Math.abs(seg0.curve) > 0.004 ? 1 : -1;
+      var snx = -Math.cos(seg0.h) * side, snz = Math.sin(seg0.h) * side;
+      var baseOff = RH + CW + RU + 18;
+      var bx = seg0.x + snx * baseOff, bz = seg0.z + snz * baseOff, by = seg0.y;
+      var yaw = seg0.h + Math.PI / 2;
+      for (var tier = 0; tier < 5; tier++) {
+        var tOff = baseOff + tier * 2.0;
+        box(seg0.x + snx * tOff, by + tier * 1.0 + 0.5, seg0.z + snz * tOff,
+            24, 1.0, 2.0, C.stand, yaw);
+        // 观众（一排小方块，用队伍色块近似）
+        for (var ci = 0; ci < 8; ci++) {
+          var along = (ci - 3.5) * 2.6;
+          var cx2 = seg0.x + snx * tOff + Math.cos(seg0.h) * along;
+          var cz2 = seg0.z + snz * tOff - Math.sin(seg0.h) * along;
+          box(cx2, by + tier * 1.0 + 1.25, cz2, 1.6, 0.7, 1.0, C.crowd, yaw);
+        }
+      }
+      box(seg0.x + snx * (baseOff + 4), by + 8.0, seg0.z + snz * (baseOff + 4), 26, 0.4, 14, C.roof, yaw);
+    }
+
+    var geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    geo.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+    geo.setIndex(idx);
+    geo.computeVertexNormals();
+    var mat = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide });
+    worldMesh = new THREE.Mesh(geo, mat);
+    worldMesh.frustumCulled = false;
+    scene.add(worldMesh);
+    return worldMesh;
+  }
+
+  // ---------------- 车模 ----------------
+  function buildCar(driver) {
+    if (!scene) return null;
+    if (carCache[driver.id]) return carCache[driver.id];
+    var g = new THREE.Group();
+    var bodyC = new THREE.Color(driver.color || '#123a8f');
+    var accC = new THREE.Color(driver.accent || '#e10600');
+    var carbon = new THREE.Color(0x14161a);
+    var black = new THREE.Color(0x0a0c10);
+    var helm = new THREE.Color(0xffd700);
+
+    function add(w, h, d, x, y, z, color) {
+      var m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d),
+        new THREE.MeshLambertMaterial({ color: color }));
+      m.position.set(x, y, z);
+      g.add(m);
+      return m;
+    }
+
+    // 车身：侧面收窄的几段（本地 +z 为车头）
+    add(0.62, 0.28, 1.55, 0, 0.34, -0.55, bodyC);   // 侧箱段
+    add(0.44, 0.30, 1.30, 0, 0.40, 0.55, bodyC);    // 座舱段
+    add(0.30, 0.22, 1.00, 0, 0.30, 1.55, bodyC);    // 鼻锥
+    add(0.18, 0.14, 0.40, 0, 0.24, 2.15, bodyC);    // 鼻尖
+    add(0.30, 0.26, 1.20, 0, 0.58, -0.65, bodyC);   // 引擎盖
+    add(0.22, 0.16, 0.12, 0, 0.60, 0.20, black);    // 进气口（朝前）
+    add(0.20, 0.14, 0.10, 0, 0.55, -1.35, bodyC);   // 后端封口
+    // 侧箱进气口（贴车身）
+    add(0.10, 0.14, 0.22, 0.30, 0.40, 0.60, black);
+    add(0.10, 0.14, 0.22, -0.30, 0.40, 0.60, black);
+    // 底板
+    add(1.25, 0.06, 3.9, 0, 0.10, -0.10, carbon);
+    // 扩散器
+    add(0.66, 0.24, 0.40, 0, 0.22, -1.90, carbon);
+    // 头盔
+    add(0.20, 0.18, 0.22, 0, 0.76, 0.35, helm);
+    // Halo：细管（前段水平 0.855m，后段下落到 0.72m）
+    var haloMat = new THREE.MeshLambertMaterial({ color: carbon });
+    var haloTube = new THREE.Mesh(new THREE.TorusGeometry(0.30, 0.018, 6, 16), haloMat);
+    haloTube.rotation.x = Math.PI / 2;
+    haloTube.position.set(0, 0.855, 0.50);
+    g.add(haloTube);
+    add(0.026, 0.26, 0.026, 0, 0.72, 1.02, carbon);   // 中央支柱
+    // 前翼：三层薄片 + 端板
+    add(1.90, 0.035, 0.33, 0, 0.11, 2.35, accC);
+    add(1.80, 0.035, 0.30, 0, 0.20, 2.28, accC);
+    add(1.70, 0.035, 0.26, 0, 0.29, 2.21, accC);
+    add(0.035, 0.26, 0.50, 0.98, 0.20, 2.30, accC);
+    add(0.035, 0.26, 0.50, -0.98, 0.20, 2.30, accC);
+    // 尾翼：主翼 + DRS + 端板 + 梁翼
+    add(1.05, 0.045, 0.34, 0, 0.90, -1.92, accC);
+    add(1.00, 0.038, 0.22, 0, 0.80, -2.16, accC);
+    add(0.035, 0.60, 0.70, 0.95, 0.70, -2.02, accC);
+    add(0.035, 0.60, 0.70, -0.95, 0.70, -2.02, accC);
+    add(0.92, 0.035, 0.22, 0, 0.34, -2.30, carbon);
+    add(0.82, 0.030, 0.18, 0, 0.22, -2.40, carbon);
+
+    // 轮胎：圆柱 + 配方色环
+    var comp = (window.Cars && Cars.compounds[driver.compound || 'medium']) || { ring: '#f5c400' };
+    var ringC = new THREE.Color(comp.ring || '#f5c400');
+    var tyreMat = new THREE.MeshLambertMaterial({ color: 0x0d0f12 });
+    var ringMat = new THREE.MeshLambertMaterial({ color: ringC });
+    var wheelGeo = new THREE.CylinderGeometry(0.36, 0.36, 0.24, 18);
+    var ringGeo = new THREE.CylinderGeometry(0.365, 0.365, 0.05, 18);
+    [[-0.78, 1.78], [0.78, 1.78], [-0.78, -1.78], [0.78, -1.78]].forEach(function (q) {
+      var w = new THREE.Mesh(wheelGeo, tyreMat);
+      w.rotation.z = Math.PI / 2;
+      w.position.set(q[0], 0.36, q[1]);
+      g.add(w);
+      var rg = new THREE.Mesh(ringGeo, ringMat);
+      rg.rotation.z = Math.PI / 2;
+      rg.position.set(q[0] + (q[0] > 0 ? 0.10 : -0.10), 0.36, q[1]);
+      g.add(rg);
+    });
+
+    g.visible = false;
+    scene.add(g);
+    carCache[driver.id] = g;
+    return g;
+  }
+
+  // ---------------- 每帧绘制 ----------------
+  function draw(race) {
+    if (!renderer || !race) return;
     resize();
     var p = race.player, track = race.track;
     var smp = Track.sample3d(track, p.z, {});
-    var px = smp.x + smp.nx * p.offset, pz = smp.z + smp.nz * p.offset, py = smp.y;
+    var px = smp.x + smp.nx * p.offset;
+    var pz = smp.z + smp.nz * p.offset;
+    var py = smp.y;
     var yaw = p.heading;
     var cockpit = state.camera === 'cockpit';
 
-    var eye, target;
     if (cockpit) {
-      var fx = Math.sin(yaw), fz = Math.cos(yaw), rx = -Math.cos(yaw), rz = Math.sin(yaw);
-      eye = [px + fx * 0.2 + rx * 0.18, py + 1.34, pz + fz * 0.2 + rz * 0.18];
-      target = [px + fx * 30, py + 1.25, pz + fz * 30];
+      var fx = Math.sin(yaw), fz = Math.cos(yaw);
+      camera.position.set(px + fx * 0.3, py + 1.05, pz + fz * 0.3);
+      camera.lookAt(px + fx * 40, py + 1.0, pz + fz * 40);
     } else {
-      var back = 10.5, up = 3.4;   // 车尾斜上方（远处高位）
-      // 刚性跟随：位置与视线都用车身真实航向（不插值 → 零滞后）
-      eye = [px - Math.sin(yaw) * back, py + up, pz - Math.cos(yaw) * back];
-      target = [px + Math.sin(yaw) * 18, py + 1.9, pz + Math.cos(yaw) * 18];
+      // 车尾斜上方：后 8.5 米、高 3.0 米，看向前方 20 米处
+      camera.position.set(px - Math.sin(yaw) * 8.5, py + 3.0, pz - Math.cos(yaw) * 8.5);
+      camera.lookAt(px + Math.sin(yaw) * 20, py + 1.6, pz + Math.cos(yaw) * 20);
     }
 
-    var fov = cockpit ? 76 : 68;
-    m4.perspective(proj, fov * Math.PI / 180, canvas.width / Math.max(1, canvas.height), 1.2, 4000);
-    m4.lookAt(view, eye[0], eye[1], eye[2], target[0], target[1], target[2], 0, 1, 0);
-    m4.multiply(vp, proj, view);
-
-    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-    gl.useProgram(prog);
-    gl.uniformMatrix4fv(loc.uVP, false, vp);
-    var sun = [0.45, 0.82, 0.35], l = Math.hypot(sun[0], sun[1], sun[2]);
-    gl.uniform3f(loc.uLight, sun[0] / l, sun[1] / l, sun[2] / l);
-    gl.uniform3f(loc.uFogCol, 0.70, 0.79, 0.88);
-
-    // 世界
-    m4.identity(model);
-    for (var wi2 = 0; wi2 < worldMeshes.length; wi2++) if (worldMeshes[wi2]) bindMesh(worldMeshes[wi2], model);
-
-    // 车辆
-    var me = p;
+    // 所有车辆
     for (var i = 0; i < race.cars.length; i++) {
       var c = race.cars[i];
-      if (c === me && cockpit) continue;         // 车手视角隐藏自己的车
+      var g = carCache[c.id];
+      if (!g) continue;
+      if (c === p && cockpit) { g.visible = false; continue; }
       var s = Track.sample3d(track, c.z, {});
-      var wx = s.x + s.nx * c.offset, wz = s.z + s.nz * c.offset, wy = s.y + 0.62;   // 路面在 +0.30，车踩在路面上
-      var car = buildCar(c);
-      m4.compose(model, wx, wy, wz, c.heading, c.roll || 0, c.pitch || 0, 1, 1, 1);
-      bindMesh(car.chassis, model);
-      // 四轮
-      var wb = 1.78, tw = 0.78;
-      [[-1, 1], [1, 1], [-1, -1], [1, -1]].forEach(function (q) {
-        var lx = q[0] * tw, lz = q[1] * wb;
-        var cw = Math.cos(c.heading), sw = Math.sin(c.heading);
-        var ox = lx * cw - lz * sw, oz = -lx * sw - lz * cw;
-        m4.compose(model, wx + ox, wy + 0.36, wz + oz, c.heading, 0, 0, 1, 1, 1);
-        bindMesh(car.wheel, model);
-      });
+      g.visible = true;
+      g.position.set(s.x + s.nx * c.offset, s.y + 0.02, s.z + s.nz * c.offset);
+      g.rotation.y = c.heading;
+      g.rotation.z = c.roll || 0;
+      g.rotation.x = c.pitch || 0;
     }
+
+    renderer.render(scene, camera);
   }
 
   return {
-    init: init, available: available, buildWorld: buildWorld, buildCar: buildCar, draw: draw, m4: m4,
-    state: state,
+    init: init, available: available, buildWorld: buildWorld, buildCar: buildCar,
+    draw: draw, state: state, version: 'V2.0.0',
   };
 })();
 

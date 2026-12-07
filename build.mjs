@@ -50,10 +50,12 @@ if (!shell.includes(marker)) {
 }
 
 // three.js 内联：放在所有模块之前，模块里直接用 window.THREE
-const threeSrc = readFileSync(join(here, 'vendor', 'three.min.js'), 'utf8');
-const bundle = '/* ==================== three.js (inlined) ==================== */\n' + threeSrc +
-  '\n\n' + MODULES.map((f) => `/* ==================== ${f} ==================== */\n` + src(f)).join('\n\n');
-const out = shell.replace(marker, bundle);
+// 关键：three.js 源码里含 "</script" 字样，直接内联会提前闭合脚本标签 → 必须转义
+const scriptTagOpen = '<' + '/script';
+const threeRaw = readFileSync(join(here, 'vendor', 'three.min.js'));
+const threeSrc = 'eval(atob(' + JSON.stringify(threeRaw.toString('base64')) + '))';
+const bundle = MODULES.map((f) => `/* ==================== ${f} ==================== */\n` + src(f)).join('\n\n');
+const out = shell.replace('/*__THREE__*/', threeSrc).replace(marker, bundle);
 
 // 1) 最新构建
 writeFileSync(join(here, 'verstappen-racing.html'), out, 'utf8');
